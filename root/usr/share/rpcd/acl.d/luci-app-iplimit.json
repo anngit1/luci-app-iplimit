@@ -1,0 +1,11 @@
+{
+	"luci-app-iplimit": {
+		"description": "Grant UCI access for IP Speed Limiter",
+		"read": {
+			"uci": [ "iplimit" ]
+		},
+		"write": {
+			"uci": [ "iplimit" ]
+		}
+	}
+}

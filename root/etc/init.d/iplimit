@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+CTL="/usr/bin/iplimit-ctl"
+
+start_service() {
+	"$CTL" apply
+}
+
+stop_service() {
+	"$CTL" stop
+}
+
+reload_service() {
+	"$CTL" apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger "iplimit"
+}

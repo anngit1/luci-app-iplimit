@@ -1,0 +1,12 @@
+config global 'settings'
+	option enabled '1'
+	option interface 'br-lan'
+	option default_rate_mbps '1000'
+
+# Example rule (uncomment or add via LuCI: Services -> IP Speed Limiter)
+# config rule
+# 	option enabled '1'
+# 	option name 'Guest Phone'
+# 	option ip '192.168.1.150'
+# 	option download_kbps '5120'
+# 	option upload_kbps '2048'

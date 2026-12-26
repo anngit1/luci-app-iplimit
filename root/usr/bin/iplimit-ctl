@@ -1,0 +1,200 @@
+#!/bin/sh
+# iplimit-ctl: Per-IPv4 download & upload speed limiter using tc (HTB + IFB)
+# Designed for OpenWrt 25.12.x (e.g., Arcadyan AW1000 qualcommax/ipq807x)
+
+IFB_DEV="ifb-iplimit"
+CONFIG_NAME="iplimit"
+
+log_msg() {
+	logger -t iplimit "$1"
+	echo "[iplimit] $1"
+}
+
+is_valid_ipv4() {
+	echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+	OLD_IFS="$IFS"
+	IFS='.'
+	set -- $1
+	IFS="$OLD_IFS"
+	for oct in "$1" "$2" "$3" "$4"; do
+		[ "$oct" -ge 0 ] 2>/dev/null && [ "$oct" -le 255 ] 2>/dev/null || return 1
+	done
+	return 0
+}
+
+is_uint() {
+	echo "$1" | grep -Eq '^[0-9]+$'
+}
+
+get_iface() {
+	local iface
+	iface="$(uci -q get ${CONFIG_NAME}.settings.interface)"
+	[ -n "$iface" ] && echo "$iface" || echo "br-lan"
+}
+
+get_default_rate_kbit() {
+	local mbps
+	mbps="$(uci -q get ${CONFIG_NAME}.settings.default_rate_mbps)"
+	if is_uint "$mbps" && [ "$mbps" -gt 0 ]; then
+		echo $((mbps * 1000))
+	else
+		echo "1000000"
+	fi
+}
+
+cleanup() {
+	local lan_if="$1"
+	tc qdisc del dev "$lan_if" root 2>/dev/null || true
+	tc qdisc del dev "$lan_if" ingress 2>/dev/null || true
+	tc qdisc del dev "$IFB_DEV" root 2>/dev/null || true
+	ip link set dev "$IFB_DEV" down 2>/dev/null || true
+	ip link del dev "$IFB_DEV" 2>/dev/null || true
+}
+
+ensure_ifb() {
+	if ! ip link show "$IFB_DEV" >/dev/null 2>&1; then
+		ip link add name "$IFB_DEV" type ifb || {
+			log_msg "ERROR: Failed to create $IFB_DEV (is kmod-ifb installed?)"
+			return 1
+		}
+	fi
+	ip link set dev "$IFB_DEV" up || return 1
+	return 0
+}
+
+setup_root_qdiscs() {
+	local lan_if="$1"
+	local def_kbit="$2"
+
+	# Download shaping (egress on LAN bridge: router -> client IP)
+	tc qdisc add dev "$lan_if" root handle 1: htb default 9999 || return 1
+	tc class add dev "$lan_if" parent 1: classid 1:9999 htb rate "${def_kbit}kbit" ceil "${def_kbit}kbit"
+
+	# Upload shaping (ingress on LAN bridge redirected to IFB: client IP -> router)
+	ensure_ifb || return 1
+	tc qdisc add dev "$lan_if" handle ffff: ingress || return 1
+	tc filter add dev "$lan_if" parent ffff: protocol ip u32 match u32 0 0 \
+		action mirred egress redirect dev "$IFB_DEV" || return 1
+
+	tc qdisc add dev "$IFB_DEV" root handle 1: htb default 9999 || return 1
+	tc class add dev "$IFB_DEV" parent 1: classid 1:9999 htb rate "${def_kbit}kbit" ceil "${def_kbit}kbit"
+	return 0
+}
+
+add_leaf_qdisc() {
+	local dev="$1"
+	local cid="$2"
+	tc qdisc add dev "$dev" parent "1:${cid}" handle "${cid}:" fq_codel 2>/dev/null || true
+}
+
+apply_rule() {
+	local section="$1"
+	local lan_if="$2"
+	local enabled name ip down_kbps up_kbps cid
+
+	config_get_bool enabled "$section" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get name "$section" name "$section"
+	config_get ip "$section" ip ""
+	config_get down_kbps "$section" download_kbps "0"
+	config_get up_kbps "$section" upload_kbps "0"
+
+	if ! is_valid_ipv4 "$ip"; then
+		log_msg "SKIP rule '$name': invalid IPv4 '$ip'"
+		return 0
+	fi
+	is_uint "$down_kbps" || down_kbps=0
+	is_uint "$up_kbps" || up_kbps=0
+
+	if [ "$down_kbps" -eq 0 ] && [ "$up_kbps" -eq 0 ]; then
+		log_msg "SKIP rule '$name' ($ip): both download and upload are 0 (unlimited)"
+		return 0
+	fi
+
+	RULE_IDX=$((RULE_IDX + 1))
+	cid=$((100 + RULE_IDX))
+
+	if [ "$down_kbps" -gt 0 ]; then
+		tc class add dev "$lan_if" parent 1: classid "1:${cid}" htb \
+			rate "${down_kbps}kbit" ceil "${down_kbps}kbit" burst 32k cburst 32k
+		add_leaf_qdisc "$lan_if" "$cid"
+		tc filter add dev "$lan_if" protocol ip parent 1: prio 1 u32 \
+			match ip dst "${ip}/32" flowid "1:${cid}"
+	fi
+
+	if [ "$up_kbps" -gt 0 ]; then
+		tc class add dev "$IFB_DEV" parent 1: classid "1:${cid}" htb \
+			rate "${up_kbps}kbit" ceil "${up_kbps}kbit" burst 32k cburst 32k
+		add_leaf_qdisc "$IFB_DEV" "$cid"
+		tc filter add dev "$IFB_DEV" protocol ip parent 1: prio 1 u32 \
+			match ip src "${ip}/32" flowid "1:${cid}"
+	fi
+
+	log_msg "Applied '$name' ($ip): down=${down_kbps}kbps up=${up_kbps}kbps [class 1:${cid}]"
+}
+
+cmd_apply() {
+	local lan_if def_kbit global_enabled
+	. /lib/functions.sh
+
+	config_load "$CONFIG_NAME"
+	lan_if="$(get_iface)"
+	def_kbit="$(get_default_rate_kbit)"
+	config_get_bool global_enabled settings enabled 1
+
+	cleanup "$lan_if"
+
+	if [ "$global_enabled" -ne 1 ]; then
+		log_msg "Service disabled in UCI settings. All limits cleared."
+		return 0
+	fi
+
+	if ! ip link show "$lan_if" >/dev/null 2>&1; then
+		log_msg "ERROR: Interface '$lan_if' does not exist."
+		return 1
+	fi
+
+	if ! setup_root_qdiscs "$lan_if" "$def_kbit"; then
+		log_msg "ERROR: Failed to initialize root HTB/IFB qdiscs on $lan_if"
+		cleanup "$lan_if"
+		return 1
+	fi
+
+	RULE_IDX=0
+	config_foreach apply_rule rule "$lan_if"
+	log_msg "Active rules applied on $lan_if (count=$RULE_IDX, default=${def_kbit}kbit)"
+}
+
+cmd_stop() {
+	local lan_if
+	lan_if="$(get_iface)"
+	cleanup "$lan_if"
+	log_msg "Stopped and cleared tc rules on $lan_if"
+}
+
+cmd_status() {
+	local lan_if
+	lan_if="$(get_iface)"
+	echo "=== Interface: $lan_if (Download / Egress) ==="
+	tc -s class show dev "$lan_if" 2>/dev/null || echo "No qdisc active."
+	echo ""
+	echo "=== Interface: $IFB_DEV (Upload / Ingress Redirect) ==="
+	tc -s class show dev "$IFB_DEV" 2>/dev/null || echo "No IFB qdisc active."
+}
+
+case "$1" in
+	apply|start|reload|restart)
+		cmd_apply
+		;;
+	stop)
+		cmd_stop
+		;;
+	status)
+		cmd_status
+		;;
+	*)
+		echo "Usage: $0 {apply|stop|reload|status}"
+		exit 1
+		;;
+esac
